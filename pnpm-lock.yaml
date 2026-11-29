@@ -511,8 +511,8 @@ packages:
       utf-8-validate:
         optional: true
 
-  zod@4.4.3:
-    resolution: {integrity: sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ==}
+  zod@4.6.7:
+    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
 snapshots:
 
@@ -631,7 +631,7 @@ snapshots:
 
   '@nairotech/yeke-tunnel@5.1.0':
     dependencies:
-      zod: 4.4.3
+      zod: 4.6.7
 
   '@types/js-yaml@4.0.9': {}
 
@@ -950,4 +950,4 @@ snapshots:
 
   ws@8.21.3: {}
 
-  zod@4.4.3: {}
+  zod@4.6.7: {}
