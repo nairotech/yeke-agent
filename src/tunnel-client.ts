@@ -48,6 +48,7 @@ import type { InternalFrame, SampleSink } from "./metrics/types.js";
 import { SampleEncoder } from "./metrics/wire.js";
 import { type IdRecord, RequestRecord, StreamRecord, TunnelSession } from "./session.js";
 import { UpstreamStream } from "./stream.js";
+import { upstreamTargetProblem } from "./upstream-path.js";
 
 /**
  * The version the agent reports to the control plane — and therefore to the
@@ -107,9 +108,12 @@ const AGENT_VERSION = process.env.YEKE_VERSION?.trim() || "unknown";
  */
 const ALLOWED_PATH_PREFIXES = ["/api", "/apis", "/openapi", "/version", "/healthz", "/livez", "/readyz"];
 
-function isAllowedPath(path: string): boolean {
+function isAllowedPath(path: string, query: string | undefined): boolean {
   if (!path.startsWith("/")) return false;
   if (path.includes("..")) return false;
+  // The upstream URL is built by concatenation; a target the URL parser would
+  // rewrite is declined here rather than sent somewhere else (`upstream-path.ts`).
+  if (upstreamTargetProblem(path, query) !== null) return false;
   return ALLOWED_PATH_PREFIXES.some((p) => path === p || path.startsWith(`${p}/`) || path.startsWith(`${p}?`));
 }
 
@@ -1240,7 +1244,7 @@ export class TunnelClient {
         record.fail({ code: "NO_TARGET", params: {} });
         return;
       }
-      if (!isAllowedPath(message.path)) {
+      if (!isAllowedPath(message.path, message.query)) {
         record.fail({ code: "PATH_NOT_ALLOWED", params: { path: message.path } });
         return;
       }
@@ -1340,7 +1344,7 @@ export class TunnelClient {
         return;
       }
 
-      if (!isAllowedPath(req.path)) {
+      if (!isAllowedPath(req.path, req.query)) {
         // Defense in depth: even if the control plane is compromised, the agent
         // only goes to apiserver paths.
         record.fail({ code: "PATH_NOT_ALLOWED", params: { path: req.path } });

@@ -3265,3 +3265,56 @@ test("a `strclose` whose code a WebSocket may not send, or whose reason does not
     await rm(kc.directory, { recursive: true, force: true });
   }
 });
+
+// Negative probe (2026-12-15, repeated 2026-12-16 with the encoded-slash case):
+// with the `upstreamTargetProblem` line removed from `isAllowedPath`, this test exits 1 (the declined targets reached the
+// fake apiserver and no PATH_NOT_ALLOWED came back); restored, it exits 0.
+test("a request or stream whose target the URL parser would rewrite is declined with PATH_NOT_ALLOWED and never reaches the apiserver; a well-formed one goes out byte for byte", async () => {
+  const api = await fakeApiserver((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  const kc = await kubeconfigFor(api.url, ["      token: t"]);
+  const h = await harness({ kubeconfig: kc.path, metricsEnabled: false });
+  const failureOfId = (id: number): unknown => {
+    for (const entry of h.core.received) {
+      const m = entry.control;
+      if (m && m.t === "err" && m.id === id) return m.code;
+    }
+    return undefined;
+  };
+  try {
+    await until("the agent said hello", () => helloSent(h.core));
+    const declined: Array<[string, string | undefined]> = [
+      ["/api/v1/nodes/node-1#x", "y=2"],
+      ["/api/v1/namespaces/default/configmaps/cm-1?", "y=2"],
+      ["/api/v1/namespaces/default/configmaps/%2e%2e", undefined],
+      ["/api/v1/nodes/node-1", "x=1#&y=2"],
+      ["/api/v1/namespaces/default/configmaps/a%2Fb", undefined],
+    ];
+    let id = 10;
+    for (const [path, query] of declined) {
+      id += 1;
+      h.core.send({ t: "req", id, method: "PATCH", path, ...(query ? { query } : {}), headers: {}, hasBody: false });
+      const current = id;
+      await until(`request ${current} was answered`, () => failureOfId(current) !== undefined);
+      assert.equal(failureOfId(current), "PATH_NOT_ALLOWED", path);
+    }
+    id += 1;
+    h.core.send({ t: "stropen", id, path: "/api/v1/namespaces/default/pods/web#/exec", query: "stdin=1", protocols: ["v5.channel.k8s.io"] } as never);
+    const streamId = id;
+    await until("the stream was answered", () => failureOfId(streamId) !== undefined);
+    assert.equal(failureOfId(streamId), "PATH_NOT_ALLOWED");
+    assert.deepEqual(api.seen, [], "a declined target reached the apiserver");
+
+    id += 1;
+    const legit = "/apis/rbac.authorization.k8s.io/v1/clusterroles/name%23with%3Fencoded";
+    h.core.send({ t: "req", id, method: "GET", path: legit, query: "y=2", headers: {}, hasBody: false });
+    await until("the well-formed request reached the apiserver", () => api.seen.length > 0);
+    assert.deepEqual(api.seen, [`GET ${legit}?y=2`]);
+  } finally {
+    await h.close();
+    await api.close();
+    await rm(kc.directory, { recursive: true, force: true });
+  }
+});
