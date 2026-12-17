@@ -3318,3 +3318,123 @@ test("a request or stream whose target the URL parser would rewrite is declined 
     await rm(kc.directory, { recursive: true, force: true });
   }
 });
+
+/**
+ * An apiserver end that keeps every byte the agent writes on any connection and
+ * reads back the request targets from those bytes, upgrades included.
+ */
+async function byteRecordingApiserver(): Promise<{
+  readonly url: string;
+  /** Request targets other than `/version`, read from the raw bytes, in arrival order. */
+  targets(): string[];
+  /** Every raw byte the agent wrote, all connections concatenated in arrival order. */
+  bytes(): Buffer;
+  close(): Promise<void>;
+}> {
+  const chunks: Buffer[] = [];
+  const upgraded: Duplex[] = [];
+  const server = createHttpServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(req.url === "/version" ? JSON.stringify({ gitVersion: "v1.31.0" }) : "{}");
+  });
+  server.on("connection", (socket) => {
+    socket.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+  });
+  server.on("upgrade", (_req: IncomingMessage, socket: Duplex) => {
+    upgraded.push(socket);
+    socket.on("error", () => {});
+    socket.end("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const bytes = (): Buffer => Buffer.concat(chunks);
+  return {
+    url: `http://127.0.0.1:${port}`,
+    bytes,
+    targets: () =>
+      [...bytes().toString("latin1").matchAll(/^[A-Z]+ (\S+) HTTP\/1\.1\r$/gm)]
+        .map((match) => match[1]!)
+        .filter((target) => target !== "/version"),
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const socket of upgraded) socket.destroy();
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+// Negative probe (2026-12-17): with only the decoded-control line for the path
+// removed from `upstreamTargetProblem`, this test exits 1 (the `%00` targets were
+// written to the apiserver); with only the one for the query removed, it exits 1
+// (`Background%00` was written). Restored, 0.
+test("a request or stream whose target decodes to a control character is declined with PATH_NOT_ALLOWED and no byte of it reaches the apiserver; well-formed ones go out byte for byte", async () => {
+  const api = await byteRecordingApiserver();
+  const kc = await kubeconfigFor(api.url, ["      token: t"]);
+  const h = await harness({ kubeconfig: kc.path, metricsEnabled: false });
+  const failureOfId = (id: number): unknown => {
+    for (const entry of h.core.received) {
+      const m = entry.control;
+      if (m && m.t === "err" && m.id === id) return m.code;
+    }
+    return undefined;
+  };
+  try {
+    await until("the agent said hello", () => helloSent(h.core));
+    const requests: Array<[string, string, string | undefined]> = [
+      ["DELETE", "/api/v1/namespaces/default/configmaps/feda2%00baska-nesne", undefined],
+      ["DELETE", "/api/v1/namespaces/kube-system%00", undefined],
+      ["GET", "/api/v1/namespaces/default/secrets/x%C2%85", undefined],
+      ["DELETE", "/api/v1/namespaces/default/configmaps/cm-1", "propagationPolicy=Background%00"],
+      ["GET", "/api/v1/pods", "labelSelector=a%C2%85"],
+    ];
+    let id = 10;
+    for (const [method, path, query] of requests) {
+      id += 1;
+      h.core.send({ t: "req", id, method, path, ...(query ? { query } : {}), headers: {}, hasBody: false });
+      const current = id;
+      await until(`request ${current} was answered`, () => failureOfId(current) !== undefined);
+      assert.equal(failureOfId(current), "PATH_NOT_ALLOWED", `${path}?${query ?? ""}`);
+    }
+    const streams: Array<[string, string]> = [
+      [`${EXEC_PATH}%00`, "command=sh&stdin=1"],
+      [EXEC_PATH, "command=sh%00&stdin=1"],
+      ["/api/v1/namespaces/default/pods/x%7f/portforward", "ports=8080"],
+    ];
+    for (const [path, query] of streams) {
+      id += 1;
+      h.core.send({ t: "stropen", id, path, query, protocols: EXEC_PROTOCOLS } as never);
+      const current = id;
+      await until(`stream ${current} was answered`, () => failureOfId(current) !== undefined);
+      assert.equal(failureOfId(current), "PATH_NOT_ALLOWED", `${path}?${query}`);
+    }
+    assert.deepEqual(api.targets(), [], "a declined target reached the apiserver");
+    for (const marker of ["%00", "%C2%85", "%7f"]) {
+      assert.ok(!api.bytes().includes(marker), `${marker} was written to the apiserver`);
+    }
+
+    const legitRequests: Array<[string, string]> = [
+      ["/apis/rbac.authorization.k8s.io/v1/clusterroles/yol%20a-%C3%A7", "dryRun=All"],
+      ["/apis/rbac.authorization.k8s.io/v1/clusterroles/system:controller:job-controller", "fieldManager=kubectl-patch"],
+      ["/api/v1/pods", "labelSelector=app+in+(a,+b)&continue=eyJ2IjoxfQ%3D%3D"],
+      ["/api/v1/namespaces/monitoring/services/http:prometheus:9090/proxy/api/v1/query_range", "query=up&step=15"],
+    ];
+    for (const [path, query] of legitRequests) {
+      id += 1;
+      h.core.send({ t: "req", id, method: "GET", path, query, headers: {}, hasBody: false });
+    }
+    await until("the well-formed requests reached the apiserver", () => api.targets().length >= legitRequests.length);
+    id += 1;
+    const legitStream = "command=%2Fbin%2Fsh&command=-c&command=ls%20-la&stdin=1&stdout=1";
+    h.core.send({ t: "stropen", id, path: EXEC_PATH, query: legitStream, protocols: EXEC_PROTOCOLS } as never);
+    await until("the well-formed stream reached the apiserver", () => api.targets().length > legitRequests.length);
+    assert.deepEqual(
+      [...api.targets()].sort(),
+      [...legitRequests.map(([path, query]) => `${path}?${query}`), `${EXEC_PATH}?${legitStream}`].sort(),
+    );
+  } finally {
+    await h.close();
+    await api.close();
+    await rm(kc.directory, { recursive: true, force: true });
+  }
+});
